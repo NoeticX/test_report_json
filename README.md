@@ -1,8 +1,4 @@
-This README is already very good 👌 — I’ll now **polish it to be cleaner, more professional, and GitHub-optimized**, while keeping it simple and structured.
 
-I removed small repetitions, tightened wording, and improved flow.
-
----
 
 # 📸 CBC Lab Report OCR Extractor
 
