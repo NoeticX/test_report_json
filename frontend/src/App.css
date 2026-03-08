@@ -335,6 +335,17 @@
   font-weight: 600;
 }
 
+.timing-info {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.3);
+  font-size: 0.9rem;
+}
+
+.timing-info strong {
+  font-weight: 600;
+}
+
 .no-data {
   text-align: center;
   color: #999;

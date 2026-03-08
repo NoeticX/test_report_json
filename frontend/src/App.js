@@ -151,6 +151,11 @@ function App() {
         {ocrResult && (
           <div className="extraction-method">
             <strong>📊 Extraction Method:</strong> {ocrResult.extraction_method === 'ollama' ? '🤖 Ollama (AI)' : '🔧 Regex (Pattern-based)'}
+            {ocrResult.timing && (
+              <div className="timing-info">
+                <strong>⏱️ Timing:</strong> OCR: {ocrResult.timing.ocr_time}s | Extraction: {ocrResult.timing.extraction_time}s | Total: {ocrResult.timing.total_time}s
+              </div>
+            )}
           </div>
         )}
 

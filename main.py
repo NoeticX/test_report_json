@@ -6,6 +6,7 @@ import shutil
 import re
 import requests
 import json
+import time
 
 
 app = FastAPI()
@@ -34,7 +35,7 @@ ocr = PaddleOCR(
 
 # Ollama configuration for LLM-based extraction
 OLLAMA_BASE_URL = "http://localhost:11434"
-OLLAMA_MODEL = "qwen2.5:3b"  # Qwen 2.5 3B - excellent at structured output and JSON generation
+OLLAMA_MODEL = "qwen3.5:cloud"  # Qwen 3.5 3B - excellent at structured output and JSON generation
 
 def query_ollama(prompt: str, timeout: int = 240) -> str:
     """Query Ollama API with a prompt and return the response."""
@@ -492,41 +493,67 @@ async def extract_cbc_endpoint(file: UploadFile = File(...), prompt: str = Form(
 
     temp_file_path = f"temp_{file.filename}"
     
+    # Start timing
+    start_time = time.time()
+    ocr_time = 0
+    extraction_time = 0
+    
     try:
         # Save image temporarily
         with open(temp_file_path, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
-            
+        
+        # Time OCR operation
+        ocr_start = time.time()
         # Run PaddleOCR 3.x - predict() returns list of result objects
         result = ocr.predict(temp_file_path)
+        ocr_time = time.time() - ocr_start
         extracted_lines = _extract_lines_from_predict_result(result)
 
         # If low quality, try legacy format
         if _is_low_quality_text(extracted_lines):
+            legacy_ocr_start = time.time()
             legacy_result = ocr.ocr(temp_file_path, cls=True)
+            ocr_time += time.time() - legacy_ocr_start
             legacy_lines = _extract_lines_from_legacy_result(legacy_result)
 
             if len(legacy_lines) > len(extracted_lines) or not _is_low_quality_text(legacy_lines):
                 extracted_lines = legacy_lines
         
+        # Time extraction operation
+        extraction_start = time.time()
         # Extract using selected method
         if use_llm:
             # User explicitly requested Ollama - use only Ollama, no fallback
             json_result = extract_json_with_ollama(extracted_lines)
+            extraction_time = time.time() - extraction_start
             if not json_result:
                 raise HTTPException(status_code=500, detail="Ollama extraction failed. Check if Ollama is running and has the 'phi' model loaded.")
+            total_time = time.time() - start_time
             return {
                 "raw_lines": extracted_lines,
                 "structured_data": json_result,
-                "extraction_method": "ollama"
+                "extraction_method": "ollama",
+                "timing": {
+                    "ocr_time": round(ocr_time, 2),
+                    "extraction_time": round(extraction_time, 2),
+                    "total_time": round(total_time, 2)
+                }
             }
         else:
             # Use regex-based extraction (default)
             json_result = parse_paddle_to_json(extracted_lines)
+            extraction_time = time.time() - extraction_start
+            total_time = time.time() - start_time
             return {
                 "raw_lines": extracted_lines,
                 "structured_data": json_result,
-                "extraction_method": "regex"
+                "extraction_method": "regex",
+                "timing": {
+                    "ocr_time": round(ocr_time, 2),
+                    "extraction_time": round(extraction_time, 2),
+                    "total_time": round(total_time, 2)
+                }
             }
         
     except Exception as e:
