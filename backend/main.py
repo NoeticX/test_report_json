@@ -9,6 +9,7 @@ from doctr.models import ocr_predictor
 import logging
 import re
 import requests
+import time
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -30,9 +31,9 @@ logger.info("Loading docTR OCR model...")
 ocr_model = ocr_predictor(pretrained=True)
 logger.info("OCR model loaded successfully")
 
-# Ollama configuration for Qwen 2.5 3B
+# Ollama configuration for Qwen 3.5 3B
 OLLAMA_BASE_URL = "http://localhost:11434"
-OLLAMA_MODEL = "qwen2.5:3b"
+OLLAMA_MODEL = "qwen3.5:cloud"
 logger.info(f"Configured to use Ollama with model: {OLLAMA_MODEL} at {OLLAMA_BASE_URL}")
 
 
@@ -69,12 +70,13 @@ async def root():
 
 
 @app.post("/ocr/extract")
-async def extract_text_from_image(file: UploadFile = File(...)):
+async def extract_text_from_image(file: UploadFile = File(...), extraction_method: str = "llm"):
     """
     Extract text from CBC lab report image using docTR OCR.
     
     Args:
         file: Image file (PNG/JPG)
+        extraction_method: Method to extract CBC data - 'llm' (default) or 'regex'
     
     Returns:
         JSON with extracted text and structured data
@@ -108,7 +110,9 @@ async def extract_text_from_image(file: UploadFile = File(...)):
         
         # Perform OCR
         logger.info("Running OCR...")
+        ocr_start_time = time.time()
         result = ocr_model(doc)
+        ocr_duration = time.time() - ocr_start_time
         
         # Extract text in structured format
         extracted_data = {
@@ -160,11 +164,26 @@ async def extract_text_from_image(file: UploadFile = File(...)):
             "word_count": len(confidence_values)
         }
         
-        # Extract CBC data using Qwen 2.5 3B model for JSON extraction
-        cbc_data = extract_cbc_with_qwen(extracted_data["full_text"])
+        # Extract CBC data using selected method (llm or regex)
+        cbc_start_time = time.time()
+        if extraction_method.lower() == "regex":
+            cbc_data = extract_cbc_from_text(extracted_data["full_text"])
+            extracted_data["extraction_method"] = "regex"
+        else:
+            cbc_data = extract_cbc_with_qwen(extracted_data["full_text"])
+            extracted_data["extraction_method"] = "llm"
+        cbc_duration = time.time() - cbc_start_time
+        
         extracted_data["cbc_data"] = cbc_data
         
-        logger.info("OCR completed successfully")
+        # Add timing information
+        extracted_data["timing"] = {
+            "ocr_duration": round(ocr_duration, 2),
+            "cbc_extraction_duration": round(cbc_duration, 2),
+            "total_duration": round(ocr_duration + cbc_duration, 2)
+        }
+        
+        logger.info(f"OCR completed successfully in {ocr_duration:.2f}s, CBC extraction in {cbc_duration:.2f}s")
         return JSONResponse(content=extracted_data)
     
     except HTTPException:
@@ -179,7 +198,7 @@ async def extract_text_from_image(file: UploadFile = File(...)):
 
 def extract_cbc_with_qwen(text: str) -> dict:
     """
-    Extract CBC parameters from text using Qwen 2.5 3B model via Ollama for JSON extraction.
+    Extract CBC parameters from text using Qwen 3.5 3B cloud model via Ollama for JSON extraction.
     
     Args:
         text: Full extracted text from OCR

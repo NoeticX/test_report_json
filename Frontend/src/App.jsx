@@ -8,6 +8,7 @@ function App() {
   const [error, setError] = useState('');
   const [fileName, setFileName] = useState('');
   const [dragActive, setDragActive] = useState(false);
+  const [extractionMethod, setExtractionMethod] = useState('llm'); // 'llm' or 'regex'
 
   const handleFileChange = (e) => {
     const selectedFile = e.target.files[0];
@@ -47,7 +48,7 @@ function App() {
     const formData = new FormData();
     formData.append('file', file);
     try {
-      const response = await fetch('http://localhost:8001/ocr/extract', {
+      const response = await fetch(`http://localhost:8001/ocr/extract?extraction_method=${extractionMethod}`, {
         method: 'POST',
         body: formData,
       });
@@ -139,6 +140,26 @@ function App() {
                   </label>
                 </div>
 
+                <div className="extraction-method-selector">
+                  <label className="method-label">Extraction Method:</label>
+                  <div className="toggle-container">
+                    <button
+                      className={`method-btn ${extractionMethod === 'llm' ? 'active' : ''}`}
+                      onClick={() => setExtractionMethod('llm')}
+                      disabled={loading}
+                    >
+                      🤖 LLM (AI-based)
+                    </button>
+                    <button
+                      className={`method-btn ${extractionMethod === 'regex' ? 'active' : ''}`}
+                      onClick={() => setExtractionMethod('regex')}
+                      disabled={loading}
+                    >
+                      🔤 Regex Pattern
+                    </button>
+                  </div>
+                </div>
+
                 <button
                   onClick={handleUpload}
                   disabled={loading || !file}
@@ -160,6 +181,13 @@ function App() {
                 <div>
                   <h2 className="section-heading">✨ Extraction Complete</h2>
                   <p className="section-subtext">File: {result.filename}</p>
+                  <p className="section-subtext">Method: {result.extraction_method?.toUpperCase() || 'N/A'}</p>
+                  {result.timing && (
+                    <p className="section-subtext timing-info">
+                      ⏱️ Total: {result.timing.total_duration}s 
+                      (OCR: {result.timing.ocr_duration}s, Extraction: {result.timing.cbc_extraction_duration}s)
+                    </p>
+                  )}
                 </div>
                 <button onClick={resetForm} className="reset-btn">
                   ↻ Upload Another
@@ -196,6 +224,13 @@ function App() {
                   readOnly
                   className="full-text-box"
                 />
+              </div>
+
+              <div className="raw-json-section">
+                <div className="section-toolbar">
+                  <h3 className="results-title">🧾 Raw JSON Response</h3>
+                </div>
+                <pre className="json-box">{JSON.stringify(result, null, 2)}</pre>
               </div>
             </section>
           )}
