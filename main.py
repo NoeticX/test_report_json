@@ -1,12 +1,25 @@
 from fastapi import FastAPI, UploadFile, File, HTTPException, Form
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from typing import Optional, List
 from paddleocr import PaddleOCR
+from PIL import Image
 import os
 import shutil
 import re
 import requests
 import json
 import time
+import io
+import base64
+
+try:
+    import torch
+    from transformers import LightOnOcrForConditionalGeneration, LightOnOcrProcessor
+except ImportError:
+    torch = None
+    LightOnOcrForConditionalGeneration = None
+    LightOnOcrProcessor = None
 
 
 app = FastAPI()
@@ -19,6 +32,19 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+# Pydantic models for request bodies
+class RefinanceRequest(BaseModel):
+    raw_lines: List[str]
+    structured_data: Optional[dict] = None
+
+
+class LightOnState:
+    model = None
+    processor = None
+    device = "cpu"
+    dtype = None
 
 # Initialize PaddleOCR with PP-OCRv5 (latest version)
 # PP-OCRv5 offers improved accuracy and performance over v4
@@ -35,45 +61,222 @@ ocr = PaddleOCR(
 
 # Ollama configuration for LLM-based extraction
 OLLAMA_BASE_URL = "http://localhost:11434"
-OLLAMA_MODEL = "qwen3.5:cloud"  # Qwen 3.5 3B - excellent at structured output and JSON generation
+OLLAMA_MODEL = "qwen3.5:cloud"  # Qwen 3.5 cloud - excellent at structured output and JSON generation runs in cloud
+OLLAMA_FALLBACK_MODEL = "qwen2.5:3b"
+LIGHTON_MODEL = "lightonai/LightOnOCR-2-1B-ocr-soup"
+
+
+def _get_lighton_components():
+    if LightOnState.model is not None and LightOnState.processor is not None:
+        return LightOnState.model, LightOnState.processor, LightOnState.device, LightOnState.dtype
+
+    if torch is None or LightOnOcrForConditionalGeneration is None or LightOnOcrProcessor is None:
+        raise RuntimeError(
+            "LightOn OCR dependencies are not installed. Install `torch` and `git+https://github.com/huggingface/transformers`."
+        )
+
+    device = "mps" if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu"
+    dtype = torch.float32 if device in ("cpu", "mps") else torch.bfloat16
+
+    print(f"Loading LightOn OCR model {LIGHTON_MODEL} on {device}...")
+    model = LightOnOcrForConditionalGeneration.from_pretrained(LIGHTON_MODEL, torch_dtype=dtype).to(device)
+    processor = LightOnOcrProcessor.from_pretrained(LIGHTON_MODEL)
+
+    LightOnState.model = model
+    LightOnState.processor = processor
+    LightOnState.device = device
+    LightOnState.dtype = dtype
+    return model, processor, device, dtype
+
+
+def _extract_json_from_text(text: str) -> Optional[dict]:
+    if not text or not isinstance(text, str):
+        return None
+
+    def _cleanup_json_string(s: str) -> str:
+        s = s.strip()
+        s = re.sub(r',\s*}', '}', s)
+        s = re.sub(r',\s*]', ']', s)
+        s = re.sub(r'\s+', ' ', s)
+        return s
+
+    def _extract_balanced_json_object(s: str) -> str:
+        start = s.find('{')
+        if start == -1:
+            return ""
+        depth = 0
+        in_str = False
+        escape = False
+        for i in range(start, len(s)):
+            ch = s[i]
+            if in_str:
+                if escape:
+                    escape = False
+                elif ch == '\\':
+                    escape = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == '{':
+                depth += 1
+            elif ch == '}':
+                depth -= 1
+                if depth == 0:
+                    return s[start:i + 1]
+        return ""
+
+    # direct JSON
+    try:
+        parsed = json.loads(_cleanup_json_string(text))
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+
+    # markdown fenced JSON
+    try:
+        code_block = re.search(r'```(?:json)?\s*([\s\S]*?)\s*```', text, re.IGNORECASE)
+        if code_block:
+            parsed = json.loads(_cleanup_json_string(code_block.group(1)))
+            if isinstance(parsed, dict):
+                return parsed
+    except Exception:
+        pass
+
+    # balanced object in mixed text
+    try:
+        candidate = _extract_balanced_json_object(text)
+        if candidate:
+            parsed = json.loads(_cleanup_json_string(candidate))
+            if isinstance(parsed, dict):
+                return parsed
+    except Exception:
+        pass
+
+    return None
+
+
+def _run_lighton_ocr(image_path: str):
+    model, processor, device, dtype = _get_lighton_components()
+
+    with Image.open(image_path) as image:
+        image = image.convert("RGB")
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+        image_base64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
+
+    conversation = [{
+        "role": "user",
+        "content": [{"type": "image", "url": f"data:image/png;base64,{image_base64}"}]
+    }]
+
+    inputs = processor.apply_chat_template(
+        conversation,
+        add_generation_prompt=True,
+        tokenize=True,
+        return_dict=True,
+        return_tensors="pt",
+    )
+    inputs = {
+        key: value.to(device=device, dtype=dtype) if value.is_floating_point() else value.to(device)
+        for key, value in inputs.items()
+    }
+
+    with torch.inference_mode():
+        output_ids = model.generate(**inputs, max_new_tokens=4096)
+
+    generated_ids = output_ids[0, inputs["input_ids"].shape[1]:]
+    output_text = processor.decode(generated_ids, skip_special_tokens=True)
+    lines = _normalize_lines(output_text.splitlines())
+    structured = _extract_json_from_text(output_text)
+    return lines, structured
 
 def query_ollama(prompt: str, timeout: int = 240) -> str:
     """Query Ollama API with a prompt and return the response."""
-    payload = {
-        "model": OLLAMA_MODEL,
-        "prompt": prompt,
-        "stream": False,
-        "temperature": 0.1,
-        "options": {
-            "num_ctx": 4096,
-            "num_predict": 2048
-        }
-    }
+    def _extract_response_text(result: dict) -> str:
+        # /api/generate normal field
+        text = (result.get("response") or "").strip()
+        if text:
+            return text
+
+        # Some backends may return content in chat-like shape
+        message = result.get("message")
+        if isinstance(message, dict):
+            text = (message.get("content") or "").strip()
+            if text:
+                return text
+
+        # Fallback keys seen across providers
+        for key in ("content", "output", "output_text"):
+            val = (result.get(key) or "").strip() if isinstance(result.get(key), str) else ""
+            if val:
+                return val
+
+        # Last resort: thinking text
+        thinking_text = (result.get("thinking") or "").strip()
+        if thinking_text:
+            print("Ollama returned empty response, using thinking content as fallback")
+            return thinking_text
+        return ""
+
+    # Try cloud model with JSON format first, then relaxed payload, then local fallback model
+    attempts = [
+        {"model": OLLAMA_MODEL, "use_json_format": True},
+        {"model": OLLAMA_MODEL, "use_json_format": False},
+        {"model": OLLAMA_FALLBACK_MODEL, "use_json_format": True},
+        {"model": OLLAMA_FALLBACK_MODEL, "use_json_format": False},
+    ]
 
     # Retry once with a higher timeout if first request times out
     timeouts = [timeout, max(timeout, 240)]
     try:
         print(f"Querying Ollama at {OLLAMA_BASE_URL} with model {OLLAMA_MODEL}...")
-        for idx, t in enumerate(timeouts, start=1):
-            try:
-                response = requests.post(
-                    f"{OLLAMA_BASE_URL}/api/generate",
-                    json=payload,
-                    timeout=(10, t)
-                )
-                print(f"Ollama response status: {response.status_code}")
-                if response.status_code == 200:
-                    result = response.json()
-                    response_text = result.get("response", "").strip()
-                    print(f"Ollama response length: {len(response_text)} chars")
-                    return response_text
-                print(f"Ollama error: {response.status_code} - {response.text}")
-                return ""
-            except requests.exceptions.ReadTimeout as e:
-                print(f"Ollama read timeout on attempt {idx}/{len(timeouts)}: {e}")
-                if idx == len(timeouts):
-                    return ""
-                print("Retrying Ollama with extended timeout...")
+        for attempt in attempts:
+            model = attempt["model"]
+            use_json_format = attempt["use_json_format"]
+
+            payload = {
+                "model": model,
+                "prompt": prompt,
+                "stream": False,
+                "think": False,
+                "temperature": 0.1,
+                "options": {
+                    "num_ctx": 4096,
+                    "num_predict": 2048
+                }
+            }
+            if use_json_format:
+                payload["format"] = "json"
+
+            print(f"Trying model={model}, format_json={use_json_format}")
+
+            for idx, t in enumerate(timeouts, start=1):
+                try:
+                    response = requests.post(
+                        f"{OLLAMA_BASE_URL}/api/generate",
+                        json=payload,
+                        timeout=(10, t)
+                    )
+                    print(f"Ollama response status: {response.status_code}")
+                    if response.status_code == 200:
+                        result = response.json()
+                        response_text = _extract_response_text(result)
+                        print(f"Ollama response length: {len(response_text)} chars")
+                        if response_text:
+                            return response_text
+                        print("Ollama returned empty content, trying next strategy...")
+                        break
+                    print(f"Ollama error: {response.status_code} - {response.text}")
+                    break
+                except requests.exceptions.ReadTimeout as e:
+                    print(f"Ollama read timeout on attempt {idx}/{len(timeouts)}: {e}")
+                    if idx < len(timeouts):
+                        print("Retrying Ollama with extended timeout...")
+                    else:
+                        print("Timeout for this strategy, trying next...")
         return ""
     except requests.exceptions.ConnectionError as e:
         print(f"Ollama connection error: {e}")
@@ -486,10 +689,123 @@ def parse_paddle_to_json(text_lines):
     return structured_data
 
 
-@app.post("/api/extract-cbc")
-async def extract_cbc_endpoint(file: UploadFile = File(...), prompt: str = Form(default=""), use_llm: bool = Form(default=False)):
+@app.post("/api/ocr")
+async def ocr_endpoint(file: UploadFile = File(...), ocr_engine: str = Form(default="paddleocr")):
+    """Extract raw OCR text only, no parsing."""
     if not file.content_type.startswith("image/"):
         raise HTTPException(status_code=400, detail="File must be an image (PNG/JPG)")
+
+    if ocr_engine not in ("paddleocr", "lighton"):
+        raise HTTPException(status_code=400, detail="ocr_engine must be 'paddleocr' or 'lighton'")
+
+    temp_file_path = f"temp_{file.filename}"
+    
+    # Start timing
+    start_time = time.time()
+    ocr_time = 0
+    
+    try:
+        # Save image temporarily
+        with open(temp_file_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+        
+        # Time OCR operation
+        ocr_start = time.time()
+        lighton_structured = None
+        if ocr_engine == "lighton":
+            extracted_lines, lighton_structured = _run_lighton_ocr(temp_file_path)
+        else:
+            result = ocr.predict(temp_file_path)
+            extracted_lines = _extract_lines_from_predict_result(result)
+
+            # If low quality, try legacy format
+            if _is_low_quality_text(extracted_lines):
+                legacy_ocr_start = time.time()
+                legacy_result = ocr.ocr(temp_file_path, cls=True)
+                ocr_time += time.time() - legacy_ocr_start
+                legacy_lines = _extract_lines_from_legacy_result(legacy_result)
+
+                if len(legacy_lines) > len(extracted_lines) or not _is_low_quality_text(legacy_lines):
+                    extracted_lines = legacy_lines
+
+        ocr_time += time.time() - ocr_start
+        
+        total_time = time.time() - start_time
+        extraction_method = "lighton_json" if (ocr_engine == "lighton" and lighton_structured) else "ocr_only"
+        return {
+            "raw_lines": extracted_lines,
+            "structured_data": lighton_structured,
+            "extraction_method": extraction_method,
+            "ocr_engine": ocr_engine,
+            "timing": {
+                "ocr_time": round(ocr_time, 2),
+                "extraction_time": 0,
+                "total_time": round(total_time, 2)
+            }
+        }
+        
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+        
+    finally:
+        if os.path.exists(temp_file_path):
+            os.remove(temp_file_path)
+
+
+@app.post("/api/refine-with-ollama")
+async def refine_with_ollama_endpoint(request: RefinanceRequest):
+    """Refine extracted test data using Ollama to convert to better JSON."""
+    if not request.raw_lines or len(request.raw_lines) == 0:
+        raise HTTPException(status_code=400, detail="raw_lines is required")
+    
+    # Start timing
+    start_time = time.time()
+    extraction_start = time.time()
+    
+    try:
+        # Use Ollama to refine/convert the test data
+        json_result = extract_json_with_ollama(request.raw_lines)
+        extraction_time = time.time() - extraction_start
+        total_time = time.time() - start_time
+        
+        if not json_result:
+            # If Ollama fails, return original structured data with warning
+            return {
+                "structured_data": request.structured_data or {"patient": {"name": "", "age": "", "sex": ""}, "tests": []},
+                "extraction_method": "regex_fallback",
+                "warning": "Ollama refinement failed. Check if Ollama is running.",
+                "timing": {
+                    "extraction_time": round(extraction_time, 2),
+                    "total_time": round(total_time, 2)
+                }
+            }
+        
+        return {
+            "structured_data": json_result,
+            "extraction_method": "ollama",
+            "timing": {
+                "extraction_time": round(extraction_time, 2),
+                "total_time": round(total_time, 2)
+            }
+        }
+        
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/extract-cbc")
+async def extract_cbc_endpoint(
+    file: UploadFile = File(...),
+    prompt: str = Form(default=""),
+    use_llm: bool = Form(default=False),
+    ocr_only: bool = Form(default=False),
+    ocr_engine: str = Form(default="paddleocr")
+):
+    if not file.content_type.startswith("image/"):
+        raise HTTPException(status_code=400, detail="File must be an image (PNG/JPG)")
+
+    if ocr_engine not in ("paddleocr", "lighton"):
+        raise HTTPException(status_code=400, detail="ocr_engine must be 'paddleocr' or 'lighton'")
 
     temp_file_path = f"temp_{file.filename}"
     
@@ -505,35 +821,85 @@ async def extract_cbc_endpoint(file: UploadFile = File(...), prompt: str = Form(
         
         # Time OCR operation
         ocr_start = time.time()
-        # Run PaddleOCR 3.x - predict() returns list of result objects
-        result = ocr.predict(temp_file_path)
-        ocr_time = time.time() - ocr_start
-        extracted_lines = _extract_lines_from_predict_result(result)
+        lighton_structured = None
+        if ocr_engine == "lighton":
+            extracted_lines, lighton_structured = _run_lighton_ocr(temp_file_path)
+        else:
+            result = ocr.predict(temp_file_path)
+            extracted_lines = _extract_lines_from_predict_result(result)
 
-        # If low quality, try legacy format
-        if _is_low_quality_text(extracted_lines):
-            legacy_ocr_start = time.time()
-            legacy_result = ocr.ocr(temp_file_path, cls=True)
-            ocr_time += time.time() - legacy_ocr_start
-            legacy_lines = _extract_lines_from_legacy_result(legacy_result)
+            # If low quality, try legacy format
+            if _is_low_quality_text(extracted_lines):
+                legacy_ocr_start = time.time()
+                legacy_result = ocr.ocr(temp_file_path, cls=True)
+                ocr_time += time.time() - legacy_ocr_start
+                legacy_lines = _extract_lines_from_legacy_result(legacy_result)
 
-            if len(legacy_lines) > len(extracted_lines) or not _is_low_quality_text(legacy_lines):
-                extracted_lines = legacy_lines
+                if len(legacy_lines) > len(extracted_lines) or not _is_low_quality_text(legacy_lines):
+                    extracted_lines = legacy_lines
+
+        ocr_time += time.time() - ocr_start
+
+        # OCR-only mode: return raw OCR output without regex/LLM parsing
+        if ocr_only:
+            total_time = time.time() - start_time
+            extraction_method = "lighton_json" if (ocr_engine == "lighton" and lighton_structured) else "ocr_only"
+            return {
+                "raw_lines": extracted_lines,
+                "structured_data": lighton_structured if lighton_structured else {"patient": {"name": "", "age": "", "sex": ""}, "tests": []},
+                "extraction_method": extraction_method,
+                "ocr_engine": ocr_engine,
+                "timing": {
+                    "ocr_time": round(ocr_time, 2),
+                    "extraction_time": 0,
+                    "total_time": round(total_time, 2)
+                }
+            }
+
+        # If LightOn already returned structured JSON, skip Ollama/regex extraction
+        if ocr_engine == "lighton" and lighton_structured:
+            total_time = time.time() - start_time
+            return {
+                "raw_lines": extracted_lines,
+                "structured_data": lighton_structured,
+                "extraction_method": "lighton_json",
+                "ocr_engine": ocr_engine,
+                "timing": {
+                    "ocr_time": round(ocr_time, 2),
+                    "extraction_time": 0,
+                    "total_time": round(total_time, 2)
+                }
+            }
         
         # Time extraction operation
         extraction_start = time.time()
         # Extract using selected method
         if use_llm:
-            # User explicitly requested Ollama - use only Ollama, no fallback
+            # Try Ollama first
             json_result = extract_json_with_ollama(extracted_lines)
             extraction_time = time.time() - extraction_start
             if not json_result:
-                raise HTTPException(status_code=500, detail="Ollama extraction failed. Check if Ollama is running and has the 'phi' model loaded.")
+                # Fallback to regex to avoid hard 500 when cloud model returns invalid/empty JSON
+                json_result = parse_paddle_to_json(extracted_lines)
+                total_time = time.time() - start_time
+                return {
+                    "raw_lines": extracted_lines,
+                    "structured_data": json_result,
+                    "extraction_method": "regex_fallback",
+                    "ocr_engine": ocr_engine,
+                    "warning": f"Ollama extraction failed for model '{OLLAMA_MODEL}'. Returned regex fallback output.",
+                    "timing": {
+                        "ocr_time": round(ocr_time, 2),
+                        "extraction_time": round(extraction_time, 2),
+                        "total_time": round(total_time, 2)
+                    }
+                }
             total_time = time.time() - start_time
             return {
                 "raw_lines": extracted_lines,
                 "structured_data": json_result,
                 "extraction_method": "ollama",
+                "ocr_engine": ocr_engine,
                 "timing": {
                     "ocr_time": round(ocr_time, 2),
                     "extraction_time": round(extraction_time, 2),
@@ -549,6 +915,7 @@ async def extract_cbc_endpoint(file: UploadFile = File(...), prompt: str = Form(
                 "raw_lines": extracted_lines,
                 "structured_data": json_result,
                 "extraction_method": "regex",
+                "ocr_engine": ocr_engine,
                 "timing": {
                     "ocr_time": round(ocr_time, 2),
                     "extraction_time": round(extraction_time, 2),

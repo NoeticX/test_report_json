@@ -9,9 +9,18 @@ function App() {
   const [ocrResult, setOcrResult] = useState(null);
   const [error, setError] = useState(null);
   const [activeTab, setActiveTab] = useState('structured');
-  const [useLLM, setUseLLM] = useState(false);
+  const [refining, setRefining] = useState(false);
+  const [ocrEngine, setOcrEngine] = useState('paddleocr');
 
   const API_URL = 'http://localhost:8002';
+
+  const getErrorMessage = (err) => {
+    const detail = err.response?.data?.detail;
+    if (!detail) return err.message || 'An unknown error occurred';
+    if (typeof detail === 'string') return detail;
+    if (Array.isArray(detail)) return detail.map(d => d.msg || JSON.stringify(d)).join('; ');
+    return JSON.stringify(detail);
+  };
 
   const handleFileSelect = (event) => {
     const file = event.target.files[0];
@@ -48,25 +57,67 @@ function App() {
     try {
       const formData = new FormData();
       formData.append('file', selectedFile);
-      formData.append('use_llm', useLLM);
+      formData.append('ocr_engine', ocrEngine);
 
-      const response = await axios.post(`${API_URL}/api/extract-cbc`, formData, {
+      // Step 1: OCR only (no extraction yet)
+      const ocrResponse = await axios.post(`${API_URL}/api/ocr`, formData, {
         headers: {
           'Content-Type': 'multipart/form-data',
         },
       });
 
-      setOcrResult(response.data);
-      setActiveTab('structured');
+      setOcrResult({
+        raw_lines: ocrResponse.data.raw_lines,
+        structured_data: ocrResponse.data.structured_data || null,
+        extraction_method: ocrResponse.data.extraction_method || 'ocr_only',
+        ocr_engine: ocrResponse.data.ocr_engine || ocrEngine,
+        timing: {
+          ocr_time: ocrResponse.data.timing.ocr_time,
+          extraction_time: ocrResponse.data.timing.extraction_time,
+          total_time: ocrResponse.data.timing.total_time
+        }
+      });
+      setActiveTab(ocrResponse.data.structured_data ? 'structured' : 'raw');
     } catch (err) {
-      setError(
-        err.response?.data?.detail ||
-        err.message ||
-        'An error occurred while processing the image'
-      );
+      setError(getErrorMessage(err));
       console.error('Error:', err);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleRefineWithOllama = async () => {
+    if (!ocrResult || !ocrResult.raw_lines) {
+      setError('No OCR data available');
+      return;
+    }
+
+    setRefining(true);
+    setError(null);
+
+    try {
+      const response = await axios.post(`${API_URL}/api/refine-with-ollama`, {
+        raw_lines: ocrResult.raw_lines,
+        structured_data: ocrResult.structured_data
+      }, {
+        headers: {
+          'Content-Type': 'application/json',
+        },
+      });
+
+      setOcrResult({
+        ...ocrResult,
+        structured_data: response.data.structured_data,
+        extraction_method: response.data.extraction_method,
+        ollama_timing: response.data.timing,
+        warning: response.data.warning
+      });
+      setActiveTab('structured');
+    } catch (err) {
+      setError(getErrorMessage(err));
+      console.error('Error:', err);
+    } finally {
+      setRefining(false);
     }
   };
 
@@ -76,6 +127,7 @@ function App() {
     setOcrResult(null);
     setError(null);
     setActiveTab('structured');
+    setRefining(false);
   };
 
   return (
@@ -107,21 +159,44 @@ function App() {
             </div>
           )}
 
-          {/* Ollama Toggle */}
-          <div className="llm-toggle-container">
-            <label className="llm-toggle">
+          <div className="ocr-engine-selector">
+            <label className="ocr-engine-option">
               <input
-                type="checkbox"
-                checked={useLLM}
-                onChange={(e) => setUseLLM(e.target.checked)}
-                disabled={loading}
+                type="radio"
+                name="ocr-engine"
+                value="paddleocr"
+                checked={ocrEngine === 'paddleocr'}
+                onChange={(e) => setOcrEngine(e.target.value)}
+                disabled={loading || refining}
               />
-              <span>🤖 Use Ollama (AI-powered extraction)</span>
+              <span>PaddleOCR</span>
             </label>
-            {useLLM && (
-              <p className="llm-note">Note: Ollama must be running on localhost:11434</p>
-            )}
+            <label className="ocr-engine-option">
+              <input
+                type="radio"
+                name="ocr-engine"
+                value="lighton"
+                checked={ocrEngine === 'lighton'}
+                onChange={(e) => setOcrEngine(e.target.value)}
+                disabled={loading || refining}
+              />
+              <span>LightOn OCR</span>
+            </label>
           </div>
+
+          {/* Ollama Refinement */}
+          {ocrResult && ocrResult.extraction_method === 'ocr_only' && (
+            <div className="llm-toggle-container">
+              <button
+                onClick={handleRefineWithOllama}
+                disabled={refining || !ocrResult}
+                className="btn btn-refine-ollama"
+              >
+                {refining ? '⏳ Converting to JSON...' : '🤖 Convert to JSON with Ollama'}
+              </button>
+              <p className="refine-note">Convert raw OCR text to structured JSON format using Ollama</p>
+            </div>
+          )}
 
           {/* Buttons */}
           <div className="button-group">
@@ -150,10 +225,21 @@ function App() {
         {/* Extraction Method */}
         {ocrResult && (
           <div className="extraction-method">
-            <strong>📊 Extraction Method:</strong> {ocrResult.extraction_method === 'ollama' ? '🤖 Ollama (AI)' : '🔧 Regex (Pattern-based)'}
+            <strong>📊 Method:</strong> {ocrResult.extraction_method === 'lighton_json' ? '💡 LightOn Direct JSON' : ocrResult.extraction_method === 'ollama' ? '🤖 Ollama (AI-Refined)' : ocrResult.extraction_method === 'ocr_only' ? '📝 OCR Only' : ocrResult.extraction_method === 'regex_fallback' ? '🔁 Regex Fallback' : '🔧 Regex'}
+            {ocrResult.ocr_engine && (
+              <div className="engine-badge">
+                🔍 {ocrResult.ocr_engine === 'lighton' ? 'LightOn OCR' : 'PaddleOCR'}
+              </div>
+            )}
+            {ocrResult.warning && (
+              <div className="warning-message">
+                ⚠️ {ocrResult.warning}
+              </div>
+            )}
             {ocrResult.timing && (
               <div className="timing-info">
-                <strong>⏱️ Timing:</strong> OCR: {ocrResult.timing.ocr_time}s | Extraction: {ocrResult.timing.extraction_time}s | Total: {ocrResult.timing.total_time}s
+                <strong>⏱️ Timing:</strong> OCR: {ocrResult.timing.ocr_time}s{ocrResult.timing.extraction_time !== undefined && ` | Extraction: ${ocrResult.timing.extraction_time}s`} | Total: {ocrResult.timing.total_time}s
+                {ocrResult.ollama_timing && ` | Ollama: ${ocrResult.ollama_timing.extraction_time}s`}
               </div>
             )}
           </div>
@@ -181,8 +267,12 @@ function App() {
               <div className="tab-content">
                 <h2>Extracted Information</h2>
 
+                {!ocrResult.structured_data && (
+                  <p className="no-data">No structured data yet. Click "Convert to JSON with Ollama" to extract.</p>
+                )}
+
                 {/* Patient Info */}
-                <div className="section">
+                {ocrResult.structured_data && <div className="section">
                   <h3 className="section-title">👤 Patient Information</h3>
                   <div className="info-grid">
                     <div className="info-item">
@@ -198,10 +288,10 @@ function App() {
                       <p>{ocrResult.structured_data?.patient?.sex || 'Not found'}</p>
                     </div>
                   </div>
-                </div>
+                </div>}
 
                 {/* Test Results */}
-                <div className="section">
+                {ocrResult.structured_data && <div className="section">
                   <h3 className="section-title">🔬 Test Results</h3>
                   {ocrResult.structured_data?.tests && ocrResult.structured_data.tests.length > 0 ? (
                     <table className="results-table">
@@ -229,17 +319,17 @@ function App() {
                   ) : (
                     <p className="no-data">No test results extracted</p>
                   )}
-                </div>
+                </div>}
 
                 {/* Raw JSON Output */}
-                <div className="section">
+                {ocrResult.structured_data && <div className="section">
                   <h3 className="section-title">📋 Raw JSON Output</h3>
                   <textarea
                     className="json-textarea"
                     value={JSON.stringify(ocrResult.structured_data, null, 2)}
                     readOnly
                   />
-                </div>
+                </div>}
               </div>
             )}
 
