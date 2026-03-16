@@ -74,37 +74,18 @@ npm --version
 
 ---
 
-## 🪟 Windows
 
-### Automatic Setup
-
-```powershell
-.\setup.bat
-```
-
-### Manual Setup
-
-```powershell
-pip install -r requirements.txt
-cd frontend
-npm install
-```
-
----
-
-## 🐧 Linux / 🍎 Mac
+### Clone, switch branch, create a venv
 
 ```bash
-bash setup.sh
-```
-
-Or manually:
-
-```bash
+git clone https://github.com/NoeticX/test_report_json.git
+git checkout lighton-ocr
+cd test_report_json/backend
+conda create -n lighton python=3.13 -y
+conda activate lighton
 pip install -r requirements.txt
-cd frontend
-npm install
 ```
+
 
 ---
 
@@ -140,7 +121,7 @@ Download installer from the website.
 ### Pull a Model
 
 ```bash
-ollama pull mistral
+ollama pull qwen3.5:cloud
 # or
 ollama pull qwen2.5:3b
 ```
@@ -186,7 +167,8 @@ http://localhost:8000/docs
 ## 3️⃣ Start Frontend (New Terminal)
 
 ```bash
-cd frontend
+cd test_report_json/frontend
+npm install
 npm start
 ```
 

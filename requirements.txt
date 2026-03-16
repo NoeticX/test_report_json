@@ -1,7 +1,0 @@
-fastapi==0.104.1
-uvicorn==0.24.0
-paddleocr==2.7.0.3
-pillow==10.0.0
-python-multipart==0.0.6
-torch>=2.2.0
-git+https://github.com/huggingface/transformers

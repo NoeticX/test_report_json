@@ -10,7 +10,6 @@ function App() {
   const [error, setError] = useState(null);
   const [activeTab, setActiveTab] = useState('structured');
   const [refining, setRefining] = useState(false);
-  const [ocrEngine, setOcrEngine] = useState('paddleocr');
 
   const API_URL = 'http://localhost:8002';
 
@@ -57,7 +56,6 @@ function App() {
     try {
       const formData = new FormData();
       formData.append('file', selectedFile);
-      formData.append('ocr_engine', ocrEngine);
 
       // Step 1: OCR only (no extraction yet)
       const ocrResponse = await axios.post(`${API_URL}/api/ocr`, formData, {
@@ -70,7 +68,6 @@ function App() {
         raw_lines: ocrResponse.data.raw_lines,
         structured_data: ocrResponse.data.structured_data || null,
         extraction_method: ocrResponse.data.extraction_method || 'ocr_only',
-        ocr_engine: ocrResponse.data.ocr_engine || ocrEngine,
         timing: {
           ocr_time: ocrResponse.data.timing.ocr_time,
           extraction_time: ocrResponse.data.timing.extraction_time,
@@ -159,31 +156,6 @@ function App() {
             </div>
           )}
 
-          <div className="ocr-engine-selector">
-            <label className="ocr-engine-option">
-              <input
-                type="radio"
-                name="ocr-engine"
-                value="paddleocr"
-                checked={ocrEngine === 'paddleocr'}
-                onChange={(e) => setOcrEngine(e.target.value)}
-                disabled={loading || refining}
-              />
-              <span>PaddleOCR</span>
-            </label>
-            <label className="ocr-engine-option">
-              <input
-                type="radio"
-                name="ocr-engine"
-                value="lighton"
-                checked={ocrEngine === 'lighton'}
-                onChange={(e) => setOcrEngine(e.target.value)}
-                disabled={loading || refining}
-              />
-              <span>LightOn OCR</span>
-            </label>
-          </div>
-
           {/* Ollama Refinement */}
           {ocrResult && ocrResult.extraction_method === 'ocr_only' && (
             <div className="llm-toggle-container">
@@ -226,11 +198,6 @@ function App() {
         {ocrResult && (
           <div className="extraction-method">
             <strong>📊 Method:</strong> {ocrResult.extraction_method === 'lighton_json' ? '💡 LightOn Direct JSON' : ocrResult.extraction_method === 'ollama' ? '🤖 Ollama (AI-Refined)' : ocrResult.extraction_method === 'ocr_only' ? '📝 OCR Only' : ocrResult.extraction_method === 'regex_fallback' ? '🔁 Regex Fallback' : '🔧 Regex'}
-            {ocrResult.ocr_engine && (
-              <div className="engine-badge">
-                🔍 {ocrResult.ocr_engine === 'lighton' ? 'LightOn OCR' : 'PaddleOCR'}
-              </div>
-            )}
             {ocrResult.warning && (
               <div className="warning-message">
                 ⚠️ {ocrResult.warning}
@@ -352,7 +319,7 @@ function App() {
 
       {/* Footer */}
       <footer className="footer">
-        <p>Powered by PaddleOCR v5 | FastAPI Backend</p>
+        <p>Powered by LightOn OCR | FastAPI Backend</p>
       </footer>
     </div>
   );
